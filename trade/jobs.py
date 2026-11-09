@@ -39,6 +39,7 @@ from trade.repo import (
     set_trade_state,
 )
 from trade.wallet import format_money, get_wallet, get_wallet_summary
+from trade import decision_log as dlog
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +131,8 @@ async def _daily_loss_hit(initial_usdt: float, pnl_today: float) -> bool:
 
 
 async def _after_close(bot, policy, pair, result, reason, ai_note=None):
+    dlog.log_event("exit", pair, reason=reason, pnl=result.get("pnl"),
+                   entry=result.get("entry_price"), exit=result.get("exit_price"), opened_at=result.get("opened_at"))
     rate = (await get_wallet_summary())["usdt_kzt_rate"]
     pnl = float(result.get("pnl") or 0.0)
     entry = float(result.get("entry_price") or 0.0)
@@ -264,6 +267,11 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
             await set_trade_state("last_eval_candle", a["candle_ts"], pair)
         logger.info("[%s] %s | %s | htf=%s | new_candle=%s",
                     pair, a["signal"], "; ".join(a["reasons"]), a["htf_trend"], new_candle)
+        if new_candle:
+            dlog.log_event("eval", pair, candle=a["candle_ts"], signal=a["signal"], htf=a["htf_trend"],
+                           failed=[c[0] for c in (a.get("checks") or []) if not c[1]],
+                           snap=a.get("snapshot"), in_position=pair in positions,
+                           paused=pause_reason if paused else None)
         if a["signal"] != "BUY" or not new_candle or pair in positions:
             continue
         skip = None
@@ -277,6 +285,7 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
             skip = "кулдаун после выхода"
         if skip:
             logger.info("[%s] BUY пропущен: %s", pair, skip)
+            dlog.log_event("skip", pair, reason=skip)
             await set_trade_state("last_trade_decision", f"HOLD ({skip})", pair)
             continue
         candidates.append(pair)
@@ -307,6 +316,7 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
         if cycle.get("ok") and (d["action"] != "BUY" or d["confidence"] < min_conf):
             await set_trade_state("last_trade_decision", "HOLD (вето модели)", pair)
             logger.info("[%s] Model veto: %s %.2f — %s", pair, d["action"], d["confidence"], d["reason"])
+            dlog.log_event("veto", pair, action=d["action"], confidence=d["confidence"], reason=d["reason"])
             continue
         if buys_today >= int(policy["max_daily_buys"]):
             break
@@ -315,9 +325,12 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
         if not result.get("success"):
             await set_trade_state("last_trade_decision", f"HOLD ({result.get('reason')})", pair)
             logger.info("[%s] BUY не исполнен: %s", pair, result.get("reason"))
+            dlog.log_event("buy_failed", pair, reason=result.get("reason"))
             continue
         buys_today += 1
         await set_trade_state("last_trade_decision", "BUY", pair)
+        dlog.log_event("buy", pair, price=result.get("price"), qty=result.get("qty"), stop=result.get("stop"),
+                       model=d, snap=a.get("snapshot"))
         summary = await get_wallet_summary(prices)
         rate = summary["usdt_kzt_rate"]
         sizing = result.get("sizing") or {}
@@ -391,5 +404,6 @@ async def trade_job(context: ContextTypes.DEFAULT_TYPE):
         return await _trade_job_impl(context)
     except Exception as e:
         logger.exception("trade_job failed: %s", e)
+        dlog.log_event("error", None, error=f"{type(e).__name__}: {e}")
     finally:
         trade_engine.release_heavy_libs()

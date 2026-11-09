@@ -469,7 +469,19 @@ async def chart_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await trade_chart_handler(update, context)
 
 
+@admin_only
+async def trade_log_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/trade_log [дней] — сводка журнала решений (по умолчанию 7, максимум 35)."""
+    from trade import decision_log
+    try:
+        days = max(1, min(35, int(context.args[0]))) if context.args else 7
+    except ValueError:
+        days = 7
+    await update.message.reply_text(decision_log.summarize(days), parse_mode="HTML")
+
+
 def register(app):
+    app.add_handler(CommandHandler("trade_log", trade_log_command))
     app.add_handler(CommandHandler("positions", positions_command))
     app.add_handler(CommandHandler("history", history_command))
     app.add_handler(CommandHandler("trade_pause", pause_command))
