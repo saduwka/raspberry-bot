@@ -202,7 +202,7 @@ async def trade_positions_handler(update: Update, context: ContextTypes.DEFAULT_
                     f"{(float(stop) / p['cur_price'] - 1) * 100:+.2f}%)") if stop else ""
         blocks.append(
             f"💰 <b>{p['pair']}</b> с {_local(p.get('opened_at'))}\n"
-            f"Вход <code>{p['entry_price']:.4f}</code> → <code>{p['cur_price']:.4f}</code>, объём <code>{p['qty']}</code>\n"
+            f"{'SHORT · ' if p.get('side') == 'short' else ''}Вход <code>{p['entry_price']:.4f}</code> → <code>{p['cur_price']:.4f}</code>, объём <code>{p['qty']}</code>\n"
             f"PnL: <code>{format_money(p['unrealized_pnl'], rate, signed=True)} ({p['unrealized_pct']:+.2f}%)</code>"
             f"{stop_txt}"
         )

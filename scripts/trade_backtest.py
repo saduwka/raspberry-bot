@@ -72,28 +72,43 @@ def stats(trades, label):
     }
 
 
-def run_v2(ltf_c, htf_c, policy, fee, slip):
-    """Та же логика, что в боте: вход на открытии следующей свечи, стоп/трейлинг по свечам."""
+def run_v2(ltf_c, htf_c, policy, fee, slip, start=60, end=None, sides=("long", "short")):
+    """Та же логика, что в боте: вход на открытии следующей свечи, стоп/трейлинг по свечам.
+
+    Лонг — пробой максимума при тренде 4h вверх; шорт (если enable_short) — пробой минимума при тренде вниз.
+    """
     ltf = st.compute(ltf_c)
     htf = st.compute_htf(htf_c)
     trades = []
     pos = None
-    for i in range(60, len(ltf_c) - 1):
+    end = end or len(ltf_c) - 1
+    for i in range(max(60, start), end):
         c = ltf_c[i]
         if pos:
-            lv = st.stop_level(pos["entry"], pos["atr"], pos["highest"], ltf["atr"][i - 1], policy)
-            if c["low"] <= lv["stop"]:
-                px = min(lv["stop"], c["open"]) * (1 - slip)
-                trades.append((px / pos["fill"] - 1 - 2 * fee) * 100)
-                pos = None
+            if pos["side"] == "long":
+                lv = st.stop_level(pos["entry"], pos["atr"], pos["ext"], ltf["atr"][i - 1], policy)
+                if c["low"] <= lv["stop"]:
+                    px = min(lv["stop"], c["open"]) * (1 - slip)
+                    trades.append((px / pos["fill"] - 1 - 2 * fee) * 100)
+                    pos = None
+                else:
+                    pos["ext"] = max(pos["ext"], c["high"])
             else:
-                pos["highest"] = max(pos["highest"], c["high"])
+                lv = st.short_stop_level(pos["entry"], pos["atr"], pos["ext"], ltf["atr"][i - 1], policy)
+                if c["high"] >= lv["stop"]:
+                    px = max(lv["stop"], c["open"]) * (1 + slip)
+                    trades.append((pos["fill"] / px - 1 - 2 * fee) * 100)
+                    pos = None
+                else:
+                    pos["ext"] = min(pos["ext"], c["low"])
             continue
         hi = bisect.bisect_right(htf["close_ts"], c["close_ts"]) - 1
-        sig, _ = st.entry_signal(ltf, i, st.htf_trend_at(htf, hi), policy)
-        if sig == "BUY":
-            nxt = ltf_c[i + 1]["open"]
-            pos = {"entry": nxt, "fill": nxt * (1 + slip), "atr": ltf["atr"][i], "highest": nxt}
+        trend = st.htf_trend_at(htf, hi)
+        nxt = ltf_c[i + 1]["open"]
+        if "long" in sides and st.entry_signal(ltf, i, trend, policy)[0] == "BUY":
+            pos = {"side": "long", "entry": nxt, "fill": nxt * (1 + slip), "atr": ltf["atr"][i], "ext": nxt}
+        elif "short" in sides and st.short_signal(ltf, i, trend, policy)[0] == "SHORT":
+            pos = {"side": "short", "entry": nxt, "fill": nxt * (1 - slip), "atr": ltf["atr"][i], "ext": nxt}
     return trades
 
 
@@ -150,6 +165,7 @@ async def main():
     ap.add_argument("--ltf", default="1h")
     ap.add_argument("--htf", default="4h")
     ap.add_argument("--old", action="store_true")
+    ap.add_argument("--halves", action="store_true", help="отдельно первая и вторая половина истории")
     args = ap.parse_args()
     from trade.policy import _DEFAULTS
     base = dict(_DEFAULTS)
@@ -191,6 +207,19 @@ async def main():
         results.sort(key=lambda s: s.get("net_pct_sum", -999), reverse=True)
         for s in results[:12]:
             print(json.dumps(s, ensure_ascii=False))
+        return
+    if args.halves:
+        for label, sides in (("long", ("long",)), ("short", ("short",)), ("long+short", ("long", "short"))):
+            for half in (0, 1):
+                allt = []
+                for p in pairs:
+                    lc = data[p]["ltf"]
+                    mid = len(lc) // 2
+                    allt += run_v2(lc, data[p]["htf"], base, args.fee, args.slip,
+                                   start=60 if half == 0 else mid, end=mid if half == 0 else None, sides=sides)
+                s = stats(allt, f"{label} half{half + 1}")
+                s["per_day"] = round(len(allt) / (args.days / 2), 2)
+                print(json.dumps(s, ensure_ascii=False))
         return
     s, rows = evaluate(base, "V2 TOTAL")
     for r in rows:

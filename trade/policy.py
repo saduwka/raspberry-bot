@@ -37,6 +37,9 @@ _DEFAULTS = {
     "atr_stop": 2.0,
     "atr_trail": 3.0,
     "max_daily_buys": 3,
+    "enable_short": True,
+    "short_adx_min": 25.0,
+    "short_atr_trail": 2.5,
     "last_patch_at": None,
     "last_patch_why": None,
     "last_silence_notice_at": None,
@@ -52,6 +55,8 @@ _RANGES = {
     "atr_stop": (float, 1.5, 3.0),
     "atr_trail": (float, 2.5, 4.0),
     "max_daily_buys": (int, 1, 6),
+    "short_adx_min": (float, 15.0, 35.0),
+    "short_atr_trail": (float, 2.0, 4.0),
 }
 
 
@@ -71,6 +76,8 @@ def clamp_policy(raw: dict | None) -> dict:
     for key, (typ, lo, hi) in _RANGES.items():
         if key in incoming and incoming[key] is not None:
             policy[key] = (_clamp_int if typ is int else _clamp_float)(incoming[key], lo, hi, policy[key])
+    if isinstance(incoming.get("enable_short"), bool):
+        policy["enable_short"] = incoming["enable_short"]
     for key in _META_KEYS:
         policy[key] = incoming.get(key)
     policy["version"] = POLICY_VERSION
@@ -101,7 +108,7 @@ def policy_can_patch(policy: dict) -> bool:
 async def set_aggression(policy: dict, level: int, why: str) -> tuple[dict, str | None]:
     before = dict(policy)
     merged = apply_aggression(level)
-    for key in ("risk_pct", "min_atr_pct"):
+    for key in ("risk_pct", "min_atr_pct", "enable_short", "short_adx_min", "short_atr_trail"):
         merged[key] = policy.get(key, merged[key])
     merged["last_silence_notice_at"] = policy.get("last_silence_notice_at")
     merged["last_patch_at"] = datetime.now(timezone.utc).isoformat()
@@ -135,7 +142,7 @@ async def apply_policy_patch(policy: dict, patch: dict | None, force: bool = Fal
             want = min(want, max(cur, ESCALATE_MAX_AGGRESSION))
             if want != cur:
                 merged = apply_aggression(want)
-                for key in ("risk_pct", "min_atr_pct") + _META_KEYS:
+                for key in ("risk_pct", "min_atr_pct", "enable_short", "short_adx_min", "short_atr_trail") + _META_KEYS:
                     merged[key] = policy.get(key, merged.get(key))
         except (TypeError, ValueError):
             pass
@@ -236,6 +243,7 @@ def format_policy(policy: dict, silence_days: float | None = None) -> str:
     return (
         f"⚙️ <b>Политика ИИ-трейдера (v2)</b>\n\n"
         f"Стратегия: <code>пробой 1h + тренд 4h, ATR-трейлинг</code>\n"
+        f"Шорт: <code>{'вкл' if policy.get('enable_short', True) else 'выкл'}</code>, ADX ≥ <code>{policy.get('short_adx_min', 25)}</code>, трейлинг <code>{policy.get('short_atr_trail', 2.5)}</code> ATR\n"
         f"Агрессия: <code>{policy['aggression']}/5</code>\n"
         f"Пробой: <code>{policy['breakout_bars']}</code> свечей 1h\n"
         f"Min confidence модели: <code>{policy['min_confidence']}</code>\n"

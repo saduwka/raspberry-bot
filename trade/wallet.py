@@ -91,12 +91,26 @@ async def reset_wallet(deposit_kzt: float = None, rate: float = None) -> dict:
     return wallet
 
 
+def is_short(pos: dict | None) -> bool:
+    return bool(pos) and pos.get("side") == "short"
+
+
+def position_value(pos: dict, price: float | None) -> float:
+    """Стоимость позиции по цене: лонг — qty·price, шорт — залог + (вход − цена)·qty."""
+    qty = float(pos.get("qty", 0.0))
+    entry = float(pos.get("entry_price") or 0.0)
+    price = float(price or entry)
+    if is_short(pos):
+        cost = float(pos.get("cost_usdt", qty * entry))
+        return cost + (entry - price) * qty
+    return qty * price
+
+
 def wallet_equity(wallet: dict, prices: dict | None = None) -> float:
     prices = prices or {}
     eq = float(wallet.get("cash_usdt", 0.0))
     for pair, pos in (wallet.get("positions") or {}).items():
-        qty = float(pos.get("qty", 0.0))
-        eq += qty * float(prices.get(pair) or pos.get("entry_price") or 0.0)
+        eq += position_value(pos, prices.get(pair))
     return eq
 
 
@@ -131,10 +145,10 @@ async def calculate_buy_qty(pair: str, price: float, stop_price: float | None = 
     budget = slot_budget
     info["slot_budget"] = round(slot_budget, 4)
     info["limited_by"] = "slot"
-    if stop_price and 0 < stop_price < price:
+    if stop_price and stop_price > 0 and stop_price != price:
         equity = wallet_equity(wallet)
         risk_usdt = equity * float(risk_pct) / 100.0
-        per_unit_loss = (price - stop_price) / price + 2 * FEE + 2 * SLIP
+        per_unit_loss = abs(price - stop_price) / price + 2 * FEE + 2 * SLIP
         risk_budget = risk_usdt / per_unit_loss
         info["risk_usdt"] = round(risk_usdt, 4)
         if risk_budget < budget:
@@ -177,6 +191,74 @@ async def allocate_buy(pair: str, price: float, qty: float, extra: dict | None =
     logger.info("Wallet BUY: %s qty=%s fill=%s cost=%s fee=%s cash=%s",
                 pair, qty, fill, notional, fee, wallet["cash_usdt"])
     return positions[pair]
+
+
+async def allocate_short(pair: str, price: float, qty: float, extra: dict | None = None) -> dict:
+    """Paper-шорт с полным залогом (1x): продажа по цене − слип, залог и комиссия списываются с кэша."""
+    wallet = await get_wallet()
+    positions = wallet.setdefault("positions", {})
+    cash = float(wallet.get("cash_usdt", 0.0))
+    fill = round(price * (1 - SLIP), 8)
+    notional = round(qty * fill, 6)
+    fee = round(notional * FEE, 6)
+    if notional + fee > cash:
+        logger.warning("Short collateral %s exceeds cash %s for %s, capping", notional + fee, cash, pair)
+        notional = max(0.0, cash - fee)
+    wallet["cash_usdt"] = round(cash - notional - fee, 6)
+    wallet["total_fees_usdt"] = round(float(wallet.get("total_fees_usdt", 0.0)) + fee, 6)
+    positions[pair] = {
+        "pair": pair,
+        "side": "short",
+        "qty": qty,
+        "entry_price": fill,
+        "signal_price": price,
+        "cost_usdt": notional,
+        "fee_buy": fee,
+        "opened_at": datetime.now(timezone.utc).isoformat(),
+        **(extra or {}),
+    }
+    await save_wallet(wallet)
+    logger.info("Wallet SHORT: %s qty=%s fill=%s collateral=%s fee=%s cash=%s",
+                pair, qty, fill, notional, fee, wallet["cash_usdt"])
+    return positions[pair]
+
+
+async def release_cover(pair: str, price: float, qty: float | None = None) -> dict:
+    """Закрытие шорта: откуп по цене + слип; PnL = (вход − выход)·qty − обе комиссии."""
+    wallet = await get_wallet()
+    positions = wallet.setdefault("positions", {})
+    pos = positions.pop(pair, None) or {}
+    qty = float(qty if qty is not None else pos.get("qty", 0.0))
+    entry_price = float(pos.get("entry_price", price))
+    collateral = float(pos.get("cost_usdt", qty * entry_price))
+    fee_open = float(pos.get("fee_buy", 0.0))
+    fill = round(price * (1 + SLIP), 8)
+    buyback = round(qty * fill, 6)
+    fee_close = round(buyback * FEE, 6)
+    gross = round((entry_price - fill) * qty, 6)
+    pnl = round(gross - fee_close - fee_open, 6)
+    wallet["cash_usdt"] = round(float(wallet.get("cash_usdt", 0.0)) + collateral + gross - fee_close, 6)
+    wallet["realized_pnl_usdt"] = round(float(wallet.get("realized_pnl_usdt", 0.0)) + pnl, 6)
+    wallet["total_fees_usdt"] = round(float(wallet.get("total_fees_usdt", 0.0)) + fee_close, 6)
+    wallet["total_trades_count"] = int(wallet.get("total_trades_count", 0)) + 1
+    if pnl > 0:
+        wallet["winning_trades"] = int(wallet.get("winning_trades", 0)) + 1
+    elif pnl < 0:
+        wallet["losing_trades"] = int(wallet.get("losing_trades", 0)) + 1
+    await save_wallet(wallet)
+    logger.info("Wallet COVER: %s qty=%s fill=%s pnl=%s cash=%s", pair, qty, fill, pnl, wallet["cash_usdt"])
+    return {
+        "pnl": pnl,
+        "proceeds": round(collateral + gross, 6),
+        "entry_cost": collateral,
+        "entry_price": entry_price,
+        "exit_price": fill,
+        "fee_total": round(fee_open + fee_close, 6),
+        "qty": qty,
+        "opened_at": pos.get("opened_at"),
+        "cash_usdt": wallet["cash_usdt"],
+        "side": "short",
+    }
 
 
 async def release_sell(pair: str, price: float, qty: float | None = None) -> dict:
@@ -233,12 +315,16 @@ async def get_wallet_summary(current_prices: dict = None) -> dict:
         entry_price = float(pos.get("entry_price", 0.0))
         cost = float(pos.get("cost_usdt", qty * entry_price))
         cur_price = float(current_prices.get(pair) or entry_price)
-        market = round(qty * cur_price, 4)
-        unrealized = round(market * (1 - FEE) - cost - float(pos.get("fee_buy", 0.0)), 4)
+        market = round(position_value(pos, cur_price), 4)
+        if is_short(pos):
+            unrealized = round((entry_price - cur_price) * qty - cur_price * qty * FEE - float(pos.get("fee_buy", 0.0)), 4)
+        else:
+            unrealized = round(market * (1 - FEE) - cost - float(pos.get("fee_buy", 0.0)), 4)
         cost_sum += cost
         market_sum += market
         pos_details.append({
             "pair": pair,
+            "side": "short" if is_short(pos) else "long",
             "qty": qty,
             "entry_price": entry_price,
             "cur_price": cur_price,
@@ -284,7 +370,7 @@ def format_wallet_message(summary: dict) -> str:
         for p in summary["positions"]:
             sign = "+" if p["unrealized_pnl"] >= 0 else ""
             lines.append(
-                f"  • <b>{p['pair']}</b>: {p['qty']} (вход <code>{p['entry_price']:.4f}</code>) "
+                f"  • <b>{p['pair']}</b>{' SHORT' if p.get('side') == 'short' else ''}: {p['qty']} (вход <code>{p['entry_price']:.4f}</code>) "
                 f"→ {format_money(p['market_usdt'], rate, code=True)} "
                 f"({format_money(p['unrealized_pnl'], rate, signed=True)} / {sign}{p['unrealized_pct']:.1f}%)"
             )

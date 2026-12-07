@@ -69,6 +69,7 @@ def summarize(days: int = 7) -> str:
         brk = sum(1 for r in rows if (r.get("snap") or {}).get("dist_to_breakout_pct") is not None
                   and r["snap"]["dist_to_breakout_pct"] <= 0)
         buy = sum(1 for r in rows if r.get("signal") == "BUY")
+        short = sum(1 for r in rows if r.get("signal") == "SHORT")
         dists = [r["snap"]["dist_to_breakout_pct"] for r in rows
                  if (r.get("snap") or {}).get("dist_to_breakout_pct") is not None]
         p0 = (rows[0].get("snap") or {}).get("price")
@@ -78,10 +79,10 @@ def summarize(days: int = 7) -> str:
         top = ", ".join(f"{k} ({v})" for k, v in reasons.most_common(2)) or "—"
         lines.append(
             f"<b>{pair}</b> {chg}: свечей 1h {n}, тренд 4h ↑ {up} ч ({up * 100 // max(n, 1)}%), "
-            f"пробоев {brk}, сигналов BUY {buy}"
+            f"пробоев {brk}, сигналов BUY {buy}, SHORT {short}"
             + (f", мин. до пробоя {min(dists):.2f}%" if dists else "")
             + f"\nМешало: {top}")
     cnt = Counter(e["event"] for e in ev)
-    lines += ["", f"Входов {cnt.get('buy', 0)}, выходов {cnt.get('exit', 0)}, "
+    lines += ["", f"Входов {cnt.get('buy', 0)} лонг / {cnt.get('short', 0)} шорт, выходов {cnt.get('exit', 0)}, "
                   f"пропусков {cnt.get('skip', 0)}, вето модели {cnt.get('veto', 0)}, ошибок {cnt.get('error', 0)}"]
     return "\n".join(lines)

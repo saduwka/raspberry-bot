@@ -1,5 +1,8 @@
 """Стратегия v2: пробой N-часового максимума по 1h в направлении тренда 4h, выход по ATR-трейлингу.
 
+v2.1: зеркальный шорт (PAPER) — пробой N-часового минимума при тренде 4h вниз и ADX ≥ short_adx_min
+с −DI > +DI; стоп atr_stop·ATR, трейлинг short_atr_trail·ATR от минимума.
+
 Модуль чистый (без БД и сети): одинаково используется в боте и в бэктесте
 (scripts/trade_backtest.py). Параметры подобраны на годе истории BTC/ETH/SOL с комиссией
 0.1% и проскальзыванием 0.05% на сторону.
@@ -84,6 +87,41 @@ def entry_checks(ltf, i, htf_trend, policy, sentiment=0.0):
     ]
 
 
+def breakdown_level(ltf, i, bars):
+    if i < bars:
+        return None
+    return min(ltf["low"][i - bars:i])
+
+
+def short_entry_checks(ltf, i, htf_trend, policy, sentiment=0.0):
+    """Чек-лист шорта на закрытой свече i."""
+    bars = int(policy.get("breakout_bars", 20))
+    min_atr_pct = float(policy.get("min_atr_pct", 0.3))
+    adx_min = float(policy.get("short_adx_min", 25))
+    close = ltf["close"][i]
+    atr_v = ltf["atr"][i]
+    level = breakdown_level(ltf, i, bars)
+    atr_pct = atr_v / close * 100 if ok(atr_v) and close else 0.0
+    adx_v, dip, din = ltf["adx"][i], ltf["di_pos"][i], ltf["di_neg"][i]
+    return [
+        ("тренд 4h вниз", htf_trend == "down"),
+        (f"пробой минимума {bars} свечей", level is not None and close < level),
+        (f"ADX ≥ {adx_min:g} и −DI > +DI", ok(adx_v) and ok(dip) and ok(din) and adx_v >= adx_min and din > dip),
+        (f"волатильность ATR ≥ {min_atr_pct:g}%", atr_pct >= min_atr_pct),
+    ]
+
+
+def short_signal(ltf, i, htf_trend, policy, sentiment=0.0):
+    if not policy.get("enable_short", True):
+        return "HOLD", ["шорт выключен"]
+    if i < 60 or not ok(ltf["atr"][i]):
+        return "HOLD", ["мало данных"]
+    failed = [name for name, passed in short_entry_checks(ltf, i, htf_trend, policy, sentiment) if not passed]
+    if not failed:
+        return "SHORT", ["все условия шорта выполнены"]
+    return "HOLD", ["шорт не выполнено: " + ", ".join(failed)]
+
+
 def entry_signal(ltf, i, htf_trend, policy, sentiment=0.0):
     if i < 60 or not ok(ltf["atr"][i]):
         return "HOLD", ["мало данных"]
@@ -105,6 +143,19 @@ def stop_level(entry, atr_entry, highest, atr_now, policy):
         if trail > stop:
             stop, stage = trail, "trailing"
     return {"stop": stop, "initial": initial, "stage": stage, "risk": entry - initial}
+
+
+def short_stop_level(entry, atr_entry, lowest, atr_now, policy):
+    """Стоп шорта: min(начальный стоп, минимум + short_trail·ATR)."""
+    atr_stop = float(policy.get("atr_stop", 2.0))
+    atr_trail = float(policy.get("short_atr_trail", 2.5))
+    initial = entry + atr_entry * atr_stop
+    stop, stage = initial, "initial"
+    if lowest is not None and atr_now:
+        trail = lowest + atr_now * atr_trail
+        if trail < stop:
+            stop, stage = trail, "trailing"
+    return {"stop": stop, "initial": initial, "stage": stage, "risk": initial - entry}
 
 
 EXIT_LABELS = {
@@ -137,4 +188,7 @@ def snapshot(pair, ltf, i, htf_trend, policy):
         "atr_pct": r(atr_v / close * 100, 3) if ok(atr_v) and close else None,
         "volume_vs_avg": r(ltf["volume"][i] / ltf["vol_sma"][i], 2) if ok(ltf["vol_sma"][i]) and ltf["vol_sma"][i] else None,
         "htf_trend": htf_trend,
+        "breakdown_level": r(breakdown_level(ltf, i, int(policy.get("breakout_bars", 20)))),
+        "di_pos": r(ltf["di_pos"][i], 2),
+        "di_neg": r(ltf["di_neg"][i], 2),
     }

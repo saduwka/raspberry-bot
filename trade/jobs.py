@@ -137,7 +137,8 @@ async def _after_close(bot, policy, pair, result, reason, ai_note=None):
     pnl = float(result.get("pnl") or 0.0)
     entry = float(result.get("entry_price") or 0.0)
     exit_p = float(result.get("exit_price") or 0.0)
-    pct = (exit_p - entry) / entry * 100 if entry else 0.0
+    short = result.get("side") == "short"
+    pct = ((entry - exit_p) if short else (exit_p - entry)) / entry * 100 if entry else 0.0
     held = ""
     opened = _parse_ts(result.get("opened_at"))
     if opened:
@@ -145,7 +146,7 @@ async def _after_close(bot, policy, pair, result, reason, ai_note=None):
         held = f"\nВ позиции: <code>{hours:.1f} ч</code>"
     wallet_sum = await get_wallet_summary()
     await _notify(bot, (
-        f"🔻 <b>ПРОДАЖА: {pair}</b> — {html.escape(st.EXIT_LABELS.get(reason, reason))}\n\n"
+        f"{'🔺 <b>ЗАКРЫТИЕ ШОРТА' if short else '🔻 <b>ПРОДАЖА'}: {pair}</b> — {html.escape(st.EXIT_LABELS.get(reason, reason))}\n\n"
         f"Вход: <code>{entry:.4f}</code> → выход: <code>{exit_p:.4f}</code> ({pct:+.2f}%)\n"
         f"Комиссии: {format_money(result.get('fee_total', 0), rate, code=True)}\n"
         f"Результат (чистый): <b>{format_money(pnl, rate, signed=True)}</b>{held}\n"
@@ -176,6 +177,7 @@ async def _after_close(bot, policy, pair, result, reason, ai_note=None):
         "pnl": pnl,
         "fees": result.get("fee_total"),
         "exit_reason": reason,
+        "side": "short" if short else "long",
         "held_hours": round((datetime.now(timezone.utc) - opened).total_seconds() / 3600, 1) if opened else None,
     }
     policy, review_msg = await review_closed_trade(policy, trade_ctx)
@@ -193,7 +195,7 @@ async def close_position_manual(bot, pair):
     price = await live_price(pair)
     if not price:
         return False, "Не удалось получить цену"
-    result = await trade_engine.close_long(pair, price, "MANUAL")
+    result = await trade_engine.close_position(pair, price, "MANUAL")
     if not result.get("success"):
         return False, result.get("reason", "ошибка")
     await _after_close(bot, await load_policy(), pair, result, "MANUAL")
@@ -212,16 +214,23 @@ async def _manage_open_positions(bot, policy, positions, prices, analyses):
         pos = positions[pair]
         entry = float(pos.get("entry_price"))
         entry_atr = float(pos.get("entry_atr") or await get_trade_state("entry_atr", pair) or analysis["atr"])
-        highest = float(await get_trade_state("highest_price", pair) or entry)
-        highest = max(highest, price)
-        await set_trade_state("highest_price", highest, pair)
-        lv = st.stop_level(entry, entry_atr, highest, analysis["atr"], policy)
+        short = pos.get("side") == "short"
+        extreme = float(await get_trade_state("highest_price", pair) or entry)
+        extreme = min(extreme, price) if short else max(extreme, price)
+        await set_trade_state("highest_price", extreme, pair)
+        if short:
+            lv = st.short_stop_level(entry, entry_atr, extreme, analysis["atr"], policy)
+            hit = price >= lv["stop"]
+        else:
+            lv = st.stop_level(entry, entry_atr, extreme, analysis["atr"], policy)
+            hit = price <= lv["stop"]
         await set_trade_state("current_stop", lv["stop"], pair)
         await set_trade_state("stop_stage", lv["stage"], pair)
-        if price <= lv["stop"]:
+        if hit:
             reason = st.exit_reason_for(lv["stage"])
-            logger.info("[%s] Exit %s: price %.4f <= stop %.4f", pair, reason, price, lv["stop"])
-            result = await trade_engine.close_long(pair, price, reason)
+            logger.info("[%s] Exit %s (%s): price %.4f stop %.4f", pair, reason, "short" if short else "long",
+                        price, lv["stop"])
+            result = await trade_engine.close_position(pair, price, reason)
             if result.get("success"):
                 policy = await _after_close(bot, policy, pair, result, reason)
     return policy
@@ -255,7 +264,7 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
     wallet = await get_wallet()
     positions = wallet.get("positions") or {}
     daily = await get_daily_trades(24)
-    buys_today = len([t for t in daily if t[1] == "BUY"])
+    buys_today = len([t for t in daily if t[1] in ("BUY", "SHORT")])
     pnl_today = sum(float(t[4] or 0) for t in daily if t[1] == "SELL")
     daily_loss = await _daily_loss_hit(float(wallet.get("initial_deposit_usdt", 20.0)), pnl_today)
 
@@ -270,9 +279,10 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
         if new_candle:
             dlog.log_event("eval", pair, candle=a["candle_ts"], signal=a["signal"], htf=a["htf_trend"],
                            failed=[c[0] for c in (a.get("checks") or []) if not c[1]],
+                           short_failed=[c[0] for c in (a.get("short_checks") or []) if not c[1]],
                            snap=a.get("snapshot"), in_position=pair in positions,
                            paused=pause_reason if paused else None)
-        if a["signal"] != "BUY" or not new_candle or pair in positions:
+        if a["signal"] not in ("BUY", "SHORT") or not new_candle or pair in positions:
             continue
         skip = None
         if paused:
@@ -284,11 +294,43 @@ async def _trade_job_impl(context: ContextTypes.DEFAULT_TYPE):
         elif _in_cooldown(await get_trade_state("last_exit_at", pair)):
             skip = "кулдаун после выхода"
         if skip:
-            logger.info("[%s] BUY пропущен: %s", pair, skip)
+            logger.info("[%s] %s пропущен: %s", pair, a["signal"], skip)
             dlog.log_event("skip", pair, reason=skip)
             await set_trade_state("last_trade_decision", f"HOLD ({skip})", pair)
             continue
         candidates.append(pair)
+
+    shorts = [p for p in candidates if analyses[p]["signal"] == "SHORT"]
+    candidates = [p for p in candidates if analyses[p]["signal"] == "BUY"]
+    for pair in shorts:
+        if buys_today >= int(policy["max_daily_buys"]):
+            break
+        a = analyses[pair]
+        price = prices.get(pair) or a["last_price"]
+        result = await trade_engine.open_short(pair, price, a["atr"], policy, avg_sentiment)
+        if not result.get("success"):
+            await set_trade_state("last_trade_decision", f"HOLD ({result.get('reason')})", pair)
+            logger.info("[%s] SHORT не исполнен: %s", pair, result.get("reason"))
+            dlog.log_event("short_failed", pair, reason=result.get("reason"))
+            continue
+        buys_today += 1
+        await set_trade_state("last_trade_decision", "SHORT", pair)
+        dlog.log_event("short", pair, price=result.get("price"), qty=result.get("qty"), stop=result.get("stop"),
+                       snap=a.get("snapshot"))
+        summary = await get_wallet_summary(prices)
+        rate = summary["usdt_kzt_rate"]
+        sizing = result.get("sizing") or {}
+        await _notify(context.bot, (
+            f"📉 <b>ШОРТ: {pair}</b>\n\n"
+            f"Цена входа: <code>{result['price']:.4f}</code>\n"
+            f"Объём: <code>{result['qty']}</code> | залог {format_money(result['notional'], rate, code=True)}\n"
+            f"Стоп: <code>{result['stop']:.4f}</code> (+{(result['stop'] / result['price'] - 1) * 100:.2f}%), "
+            f"риск {format_money(sizing.get('risk_usdt', 0), rate)}\n"
+            f"Сигнал: пробой минимума {policy['breakout_bars']} свечей 1h, тренд 4h ↓, ADX {a['snapshot'].get('adx')}\n"
+            f"💼 Свободно: {format_money(summary['cash_usdt'], rate, code=True)} | "
+            f"Слоты: <code>{summary['positions_count']}/{summary['max_positions']}</code>\n"
+            f"Режим: 🧪 PAPER (шорт только виртуальный)"
+        ))
 
     if not candidates:
         return
@@ -382,7 +424,7 @@ async def send_daily_trade_analytics(update: Update | ContextTypes.DEFAULT_TYPE,
         f"💰 <b>Статистика за 24ч:</b>\n"
         f"PnL (чистый): {format_money(total_pnl, rate, signed=True, code=True)}\n"
         f"Сделок закрыто: <code>{len(sells)}</code> (W:{wins} / L:{losses}), открыто: "
-        f"<code>{len([r for r in rows if r[1] == 'BUY'])}</code>\n"
+        f"<code>{len([r for r in rows if r[1] in ('BUY', 'SHORT')])}</code>\n"
         f"Комиссии: {format_money(fees, rate, code=True)}\n\n"
         f"{wallet_block}\n"
         f"{format_policy(policy, silence_days)}"
