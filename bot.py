@@ -31,7 +31,10 @@ from news.jobs import send_weekly_digest
 from system.backup import backup_db_job
 from system.handlers import process_scroll_text_step, show_system_menu
 from system.handlers import register as register_system
+from media.handlers import maybe_handle_yandex_link
+from media.handlers import register as register_media
 from system.health import check_health_alert, get_stats
+from trade.handlers import register as register_trade
 from trade.handlers import show_trade_menu
 from trade.jobs import send_daily_trade_analytics, trade_job
 
@@ -48,11 +51,38 @@ def _setup_logging():
     console_handler.setFormatter(log_formatter)
     console_handler.setLevel(logging.INFO)
     logging.basicConfig(level=logging.INFO, handlers=[file_handler, console_handler])
+    for noisy in ("httpx", "httpcore", "apscheduler.executors.default"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+MENU_BUTTONS = {
+    "🔍 Новости": show_news_menu,
+    "⚙️ Система": show_system_menu,
+    "📈 Трейдинг": show_trade_menu,
+    "💼 Вакансии": show_jobs_menu,
+}
+
+CHAT_HISTORY_KEY = "chat_history"
+CHAT_HISTORY_MAX = 12
+
+
+def _chat_history(context: ContextTypes.DEFAULT_TYPE) -> list:
+    history = context.user_data.get(CHAT_HISTORY_KEY)
+    if not isinstance(history, list):
+        history = []
+        context.user_data[CHAT_HISTORY_KEY] = history
+    return history
 
 
 @admin_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🎮 Привет! Управление ботом:", reply_markup=reply_keyboard())
+    context.user_data[CHAT_HISTORY_KEY] = []
+    await update.message.reply_text(
+        "🎮 Привет! Управление ботом.\n"
+        "Пиши сообщение — ответит локальная модель (sadu); умеет смотреть статус Pi и управлять allowlist-сервисами.\n"
+        "Кнопки меню работают как раньше. История: «очистить чат».",
+        reply_markup=reply_keyboard(),
+    )
 
 
 @admin_only
@@ -62,22 +92,56 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text
-    if text == "🔍 Новости":
-        await show_news_menu(update, context)
-    elif text == "⚙️ Система":
-        await show_system_menu(update, context)
-    elif text == "📈 Трейдинг":
-        await show_trade_menu(update, context)
-    elif text == "💼 Вакансии":
-        await show_jobs_menu(update, context)
-    elif text == "/start":
+    from ai import client as local_llm
+
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+
+    if text == "/start":
         await start(update, context)
+        return
+
+    menu_handler = MENU_BUTTONS.get(text)
+    if menu_handler:
+        await menu_handler(update, context)
+        return
+
+    if await maybe_handle_yandex_link(update, context):
+        return
+
+    if text.lower() in {"/clear", "очистить чат", "clear"}:
+        context.user_data[CHAT_HISTORY_KEY] = []
+        await update.message.reply_text("🧹 История чата очищена.", reply_markup=reply_keyboard())
+        return
+
+    waiting = await update.message.reply_text("⏳ Думаю…")
+    history = _chat_history(context)
+    history.append({"role": "user", "content": text})
+
+    from ai.agent import run_chat
+
+    reply = await run_chat(history[-CHAT_HISTORY_MAX:], timeout=90)
+    if not reply:
+        history.pop()
+        err = local_llm.last_error or "нет ответа"
+        await waiting.edit_text(f"❌ Модель недоступна: {err}")
+        return
+
+    cleaned = reply.strip()
+    history.append({"role": "assistant", "content": cleaned})
+    context.user_data[CHAT_HISTORY_KEY] = history[-CHAT_HISTORY_MAX:]
+
+    if len(cleaned) > 3900:
+        cleaned = cleaned[:3900] + "…"
+
+    await waiting.edit_text(cleaned)
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from config import ADMIN_ID as admin_id
     from jobs import handlers as jobs_handlers
+    from media import handlers as media_handlers
     from news import handlers as news_handlers
     from system import handlers as system_handlers
     from trade import handlers as trade_handlers
@@ -88,7 +152,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = query.data
 
-    for module in (system_handlers, news_handlers, jobs_handlers, trade_handlers):
+    for module in (media_handlers, system_handlers, news_handlers, jobs_handlers, trade_handlers):
         result = await module.handle_callback(update, context, data)
         if result is not None:
             return result
@@ -177,6 +241,8 @@ def main():
     register_system(app)
     register_news(app)
     register_jobs(app)
+    register_trade(app)
+    register_media(app)
 
     from jobs.handlers import cover_letter_callback, dismiss_job_callback
 

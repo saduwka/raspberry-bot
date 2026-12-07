@@ -2,6 +2,7 @@ import html
 import logging
 import os
 import subprocess
+import time
 import sys
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -24,13 +25,6 @@ from system.repo import set_oled_config
 _MUSIC_ROOT = "/root"
 if _MUSIC_ROOT not in sys.path:
     sys.path.insert(0, _MUSIC_ROOT)
-from music.bluetooth import (
-    connect_device,
-    disconnect_device,
-    is_bluetooth_powered,
-    list_paired_devices,
-    set_bluetooth_power,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -94,10 +88,11 @@ def system_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Статус RPi", callback_data="cmd_status"),
          InlineKeyboardButton("🤖 Local AI", callback_data="cmd_ai")],
-        [InlineKeyboardButton("🎵 Музыка", callback_data="music_menu"),
-         InlineKeyboardButton("📶 Bluetooth", callback_data="music_bt_menu")],
+        [InlineKeyboardButton("🎵 Музыка", callback_data="music_menu")],
         [InlineKeyboardButton("📺 OLED Дисплей", callback_data="oled_menu"),
          InlineKeyboardButton("⚙️ Настройки", callback_data="set_back")],
+        [InlineKeyboardButton("📺 AirPlay ▶", callback_data="uxplay_start"),
+         InlineKeyboardButton("📺 AirPlay ⏹", callback_data="uxplay_stop")],
         [InlineKeyboardButton("🔄 Перезапуск", callback_data="set_restart")],
     ])
 
@@ -387,38 +382,9 @@ def music_keyboard() -> InlineKeyboardMarkup:
          InlineKeyboardButton("⏭ Далее", callback_data="music_next")],
         [InlineKeyboardButton("⏹ Стоп", callback_data="music_stop"),
          InlineKeyboardButton("ℹ️ Сейчас играет", callback_data="music_status")],
-        [InlineKeyboardButton("📶 Bluetooth", callback_data="music_bt_menu")],
         [InlineKeyboardButton("⬅️ Назад", callback_data="back_to_system")],
     ])
 
-
-def bluetooth_keyboard() -> InlineKeyboardMarkup:
-    is_on = is_bluetooth_powered()
-    rows = []
-    if is_on:
-        devices = list_paired_devices()
-        for device in devices:
-            dev_name = device.name or device.mac
-            if len(dev_name) > 22:
-                dev_name = dev_name[:20] + "…"
-            if device.connected:
-                label = f"🔌 Отключить: {dev_name}"
-                cb = f"music_bt_disconnect::{device.mac}"
-            else:
-                label = f"📶 Подключить: {dev_name}"
-                cb = f"music_bt_connect::{device.mac}"
-            rows.append([InlineKeyboardButton(label, callback_data=cb)])
-        if not devices:
-            rows.append([InlineKeyboardButton("Нет спаренных устройств", callback_data="music_bt_refresh")])
-        rows.append([InlineKeyboardButton("⚡️ Выключить Bluetooth", callback_data="music_bt_power::off")])
-    else:
-        rows.append([InlineKeyboardButton("⚡️ Включить Bluetooth", callback_data="music_bt_power::on")])
-
-    rows.append([
-        InlineKeyboardButton("🔄 Обновить", callback_data="music_bt_refresh"),
-        InlineKeyboardButton("⬅️ Назад", callback_data="music_menu"),
-    ])
-    return InlineKeyboardMarkup(rows)
 
 
 async def show_music_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -439,41 +405,6 @@ async def show_music_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
 
-
-async def show_bluetooth_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    is_on = is_bluetooth_powered()
-    status_icon = "🟢" if is_on else "🔴"
-    status_text = "Включен" if is_on else "Выключен"
-
-    header = f"📶 <b>Bluetooth</b>: {status_icon} <b>{status_text}</b>\n\n"
-    if not is_on:
-        text = header + "Адаптер Bluetooth выключен. Нажмите «Включить Bluetooth», чтобы активировать."
-    else:
-        devices = list_paired_devices()
-        if devices:
-            lines = [
-                f"{'🟢' if device.connected else '⚪️'} <code>{device.mac}</code> {html.escape(device.name or 'Без имени')} "
-                f"({'Подключено' if device.connected else 'Отключено'})"
-                for device in devices
-            ]
-            text = header + "<b>Устройства:</b>\n" + "\n".join(lines)
-        else:
-            text = (
-                header +
-                "Пока нет спаренных устройств. Спарьте колонку через <code>bluetoothctl</code>, "
-                "после этого она появится здесь."
-            )
-
-    keyboard = bluetooth_keyboard()
-    if query:
-        try:
-            await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                raise
-    else:
-        await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 async def process_scroll_text_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -557,57 +488,89 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
     if data == "music_status":
         await show_music_menu(update, context)
         return True
-    if data == "music_bt_menu":
-        await show_bluetooth_menu(update, context)
-        return True
-    if data == "music_bt_refresh":
-        await show_bluetooth_menu(update, context)
-        return True
-    if data.startswith("music_bt_connect::"):
-        mac = data.split("::", 1)[1]
-        await query.answer("📶 Подключаю колонку...")
-        try:
-            ok, output = connect_device(mac)
-            prefix = "✅ Устройство подключено." if ok else "⚠️ Подключение не подтверждено."
-            await query.message.reply_text(
-                f"{prefix}\n\n<code>{html.escape(output[-3000:])}</code>",
-                parse_mode="HTML",
-            )
-        except Exception as e:
-            await query.message.reply_text(f"❌ Ошибка Bluetooth: {html.escape(str(e))}", parse_mode="HTML")
-        await show_bluetooth_menu(update, context)
-        return True
-    if data.startswith("music_bt_disconnect::"):
-        mac = data.split("::", 1)[1]
-        await query.answer("🔌 Отключаю устройство...")
-        try:
-            ok, output = disconnect_device(mac)
-            prefix = "✅ Устройство отключено." if ok else "⚠️ Не удалось отключить устройство."
-            clean_out = output.strip()
-            msg = f"{prefix}\n\n<code>{html.escape(clean_out[-2000:])}</code>" if clean_out else prefix
-            await query.message.reply_text(msg, parse_mode="HTML")
-        except Exception as e:
-            await query.message.reply_text(f"❌ Ошибка Bluetooth: {html.escape(str(e))}", parse_mode="HTML")
-        await show_bluetooth_menu(update, context)
-        return True
-    if data.startswith("music_bt_power::"):
-        action = data.split("::", 1)[1]
-        turn_on = (action == "on")
-        action_text = "Включаю Bluetooth..." if turn_on else "Выключаю Bluetooth..."
-        await query.answer(f"⚡️ {action_text}")
-        try:
-            ok, output = set_bluetooth_power(turn_on)
-            state_word = "включен" if turn_on else "выключен"
-            prefix = f"✅ Bluetooth {state_word}." if ok else "⚠️ Не удалось изменить состояние Bluetooth."
-            clean_out = output.strip()
-            msg = f"{prefix}\n\n<code>{html.escape(clean_out[-2000:])}</code>" if clean_out else prefix
-            await query.message.reply_text(msg, parse_mode="HTML")
-        except Exception as e:
-            await query.message.reply_text(f"❌ Ошибка питания Bluetooth: {html.escape(str(e))}", parse_mode="HTML")
-        await show_bluetooth_menu(update, context)
-        return True
     if data == "back_to_system":
         await show_system_menu(update, context)
+        return True
+    if data == "uxplay_start":
+        try:
+            subprocess.run(["systemctl", "reset-failed", "uxplay-display"], capture_output=True, timeout=5, check=False)
+            subprocess.run(["systemctl", "stop", "uxplay-display"], capture_output=True, timeout=15, check=False)
+            time.sleep(0.5)
+            subprocess.run(["pkill", "-x", "uxplay"], capture_output=True, timeout=5, check=False)
+            time.sleep(0.5)
+            r = subprocess.run(
+                ["systemctl", "restart", "uxplay-display"],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            active = "inactive"
+            for _ in range(8):
+                time.sleep(0.5)
+                active = subprocess.run(
+                    ["systemctl", "is-active", "uxplay-display"],
+                    capture_output=True, text=True, timeout=5, check=False,
+                ).stdout.strip()
+                if active == "active":
+                    break
+            ok = active == "active"
+            msg = f"{'✅' if ok else '⚠️'} UxPlay: <code>{html.escape(active)}</code>"
+            if not ok:
+                log = subprocess.run(
+                    ["journalctl", "-u", "uxplay-display", "-n", "12", "--no-pager"],
+                    capture_output=True, text=True, timeout=10, check=False,
+                ).stdout.strip()
+                if log:
+                    msg += "\n<code>" + html.escape(log[-900:]) + "</code>"
+            err = (r.stderr or r.stdout or "").strip()
+            if err:
+                msg += "\n<code>" + html.escape(err[-400:]) + "</code>"
+            await query.message.edit_text(
+                msg,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Назад", callback_data="back_to_system")]]
+                ),
+            )
+        except Exception as exc:
+            await query.message.edit_text(
+                f"❌ UxPlay start: {html.escape(str(exc))}",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Назад", callback_data="back_to_system")]]
+                ),
+            )
+        return True
+    if data == "uxplay_stop":
+        try:
+            r = subprocess.run(
+                ["systemctl", "stop", "uxplay-display"],
+                capture_output=True, text=True, timeout=20, check=False,
+            )
+            subprocess.run(["pkill", "-x", "uxplay"], capture_output=True, timeout=5, check=False)
+            time.sleep(0.3)
+            active = subprocess.run(
+                ["systemctl", "is-active", "uxplay-display"],
+                capture_output=True, text=True, timeout=5, check=False,
+            ).stdout.strip()
+            ok = active == "inactive"
+            msg = f"{'✅' if ok else '⚠️'} UxPlay: <code>{html.escape(active)}</code>"
+            err = (r.stderr or r.stdout or "").strip()
+            if err:
+                msg += "\n<code>" + html.escape(err[-500:]) + "</code>"
+            await query.message.edit_text(
+                msg,
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Назад", callback_data="back_to_system")]]
+                ),
+            )
+        except Exception as exc:
+            await query.message.edit_text(
+                f"❌ UxPlay stop: {html.escape(str(exc))}",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ Назад", callback_data="back_to_system")]]
+                ),
+            )
         return True
     if data == "cmd_status":
         await query.message.edit_text(
@@ -622,61 +585,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, da
     return None
 
 
-@admin_only
-async def bt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await show_bluetooth_menu(update, context)
-
-
-@admin_only
-async def bt_power_on_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        ok, output = set_bluetooth_power(True)
-        status = "✅ Bluetooth включен." if ok else "⚠️ Не удалось включить Bluetooth."
-        clean_out = output.strip()
-        msg = f"{status}\n\n<code>{html.escape(clean_out[-1000:])}</code>" if clean_out else status
-        await update.effective_message.reply_text(msg, parse_mode="HTML")
-    except Exception as exc:
-        await update.effective_message.reply_text(f"❌ Ошибка: {html.escape(str(exc))}", parse_mode="HTML")
-
-
-@admin_only
-async def bt_power_off_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        ok, output = set_bluetooth_power(False)
-        status = "✅ Bluetooth выключен." if ok else "⚠️ Не удалось выключить Bluetooth."
-        clean_out = output.strip()
-        msg = f"{status}\n\n<code>{html.escape(clean_out[-1000:])}</code>" if clean_out else status
-        await update.effective_message.reply_text(msg, parse_mode="HTML")
-    except Exception as exc:
-        await update.effective_message.reply_text(f"❌ Ошибка: {html.escape(str(exc))}", parse_mode="HTML")
-
-
-@admin_only
-async def bt_disconnect_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mac = context.args[0] if context.args else None
-    if not mac:
-        connected = [d for d in list_paired_devices() if d.connected]
-        if not connected:
-            await update.effective_message.reply_text("ℹ️ Нет подключенных Bluetooth-устройств.")
-            return
-        mac = connected[0].mac
-    try:
-        ok, output = disconnect_device(mac)
-        status = f"✅ Устройство <code>{mac}</code> отключено." if ok else f"⚠️ Не удалось отключить <code>{mac}</code>."
-        clean_out = output.strip()
-        msg = f"{status}\n\n<code>{html.escape(clean_out[-1000:])}</code>" if clean_out else status
-        await update.effective_message.reply_text(msg, parse_mode="HTML")
-    except Exception as exc:
-        await update.effective_message.reply_text(f"❌ Ошибка: {html.escape(str(exc))}", parse_mode="HTML")
-
 
 def register(app):
     app.add_handler(CommandHandler("restart", restart_bot))
     app.add_handler(CommandHandler("ai", ai_command))
-    app.add_handler(CommandHandler("bt", bt_command))
-    app.add_handler(CommandHandler("bluetooth", bt_command))
-    app.add_handler(CommandHandler("bton", bt_power_on_command))
-    app.add_handler(CommandHandler("btoff", bt_power_off_command))
-    app.add_handler(CommandHandler("btdisconnect", bt_disconnect_command))
     app.add_handler(CallbackQueryHandler(oled_menu_handler, pattern="^oled_menu$"))
     app.add_handler(CallbackQueryHandler(oled_callback_handler, pattern="^oled_(pwr|scr|restart|mode_)"))

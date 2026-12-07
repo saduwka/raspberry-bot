@@ -2,7 +2,7 @@
 
 import re
 
-from ai.job_role_filters import is_developer_role, is_excluded_role
+from ai.job_role_filters import is_developer_role, is_excluded_role, require_frontend_title
 
 _FRONTEND_ROLES = (
     "frontend", "front-end", "front end", "ui engineer", "web developer",
@@ -51,14 +51,11 @@ def score_job_rules(job_title: str, company: str, description: str) -> dict:
     core_stack_match = False
     is_worldwide = any(m in text for m in _REMOTE_MARKERS)
 
-    is_frontend = any(r in title_lower for r in _FRONTEND_ROLES) or any(
-        r in text for r in _FRONTEND_ROLES
-    )
-    if not is_frontend:
+    if not require_frontend_title(job_title):
         return _result(
-            0, is_worldwide, False, [], ["frontend не обнаружен"],
+            0, is_worldwide, False, [], ["frontend не обнаружен в title"],
             "Remote" if is_worldwide else "Локация неясна",
-            "Не похоже на frontend-вакансию", _has_salary(text),
+            "Не похоже на frontend-вакансию по title", _has_salary(text),
         )
 
     vue_hit = any(m in text for m in _VUE_MARKERS) or "vue" in title_lower
